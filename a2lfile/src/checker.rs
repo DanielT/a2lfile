@@ -96,6 +96,8 @@ pub fn check(a2l_file: &A2lFile) -> Vec<A2lError> {
         for typedef_structure in &module.typedef_structure {
             check_typedef_structure(typedef_structure, &typedefs, &mut results);
         }
+
+        check_address_overlaps(module, &mut results);
     }
 
     results
@@ -1402,6 +1404,157 @@ fn check_limits_valid(existing: (f64, f64), calculated: (f64, f64)) -> bool {
     (calculated.0 - existing.0) <= epsilon_lower && (existing.1 - calculated.1) <= epsilon_upper
 }
 
+// check that no two CHARACTERISTICs or AXIS_PTS use the same memory
+fn check_address_overlaps(module: &Module, log_msgs: &mut Vec<A2lError>) {
+    let mut ranges = Vec::new();
+    for characteristic in &module.characteristic {
+        // a BIT_MASK shares memory on purpose, a VIRTUAL_CHARACTERISTIC has none
+        if characteristic.bit_mask.is_none()
+            && characteristic.virtual_characteristic.is_none()
+            && let Some(size) = characteristic_size(characteristic, module)
+        {
+            let extension = extension_value(&characteristic.ecu_address_extension);
+            let start = u64::from(characteristic.address);
+            let line = characteristic.get_line();
+            let item = ("CHARACTERISTIC", &characteristic.name, line);
+            ranges.push(((extension, start, start + size), item));
+        }
+    }
+    for axis_pts in &module.axis_pts {
+        let axes = [(axis_pts.max_axis_points, true)];
+        if let Some(rl) = module.record_layout.get(&axis_pts.deposit_record)
+            && let Some(size) = record_layout_size(rl, &axes, Some(0))
+        {
+            let extension = extension_value(&axis_pts.ecu_address_extension);
+            let start = u64::from(axis_pts.address);
+            let item = ("AXIS_PTS", &axis_pts.name, axis_pts.get_line());
+            ranges.push(((extension, start, start + size), item));
+        }
+    }
+    // address 0 is a placeholder for objects without a known address
+    ranges.retain(|((_, start, end), _)| *start != 0 && end > start);
+    ranges.sort_by_key(|(range, _)| *range);
+
+    // compare each object with the preceding object that reaches furthest
+    let mut furthest: Option<&((i16, u64, u64), _)> = None;
+    for current in &ranges {
+        let ((extension, start, end), (blockname, name, line)) = current;
+        if let Some(((other_extension, other_start, other_end), other_item)) = furthest
+            && other_extension == extension
+        {
+            if start < other_end {
+                let (other_blockname, other_name, other_line) = other_item;
+                log_msgs.push(A2lError::ContentError {
+                    item_name: name.to_string(),
+                    blockname: blockname.to_string(),
+                    line: *line,
+                    description: format!(
+                        "Memory at 0x{start:X} overlaps {other_blockname} {other_name} at 0x{other_start:X} on line {other_line}."
+                    ),
+                });
+            }
+            if end <= other_end {
+                continue;
+            }
+        }
+        furthest = Some(current);
+    }
+}
+
+fn extension_value(extension: &Option<EcuAddressExtension>) -> i16 {
+    extension
+        .as_ref()
+        .map_or(0, |extension| extension.extension)
+}
+
+fn characteristic_size(characteristic: &Characteristic, module: &Module) -> Option<u64> {
+    if characteristic.map_list.is_some() {
+        return None;
+    }
+    let rl = module.record_layout.get(&characteristic.deposit)?;
+    let mut axes = Vec::new();
+    for axis_descr in &characteristic.axis_descr {
+        let std_axis = axis_descr.attribute == AxisDescrAttribute::StdAxis;
+        let mut points = axis_descr.max_axis_points;
+        if let Some(par) = &axis_descr.fix_axis_par {
+            points = par.number_apo;
+        } else if let Some(par) = &axis_descr.fix_axis_par_dist {
+            points = par.number_apo;
+        } else if let Some(list) = &axis_descr.fix_axis_par_list {
+            points = u16::try_from(list.axis_pts_value_list.len()).unwrap_or(u16::MAX);
+        }
+        axes.push((points, std_axis));
+    }
+    let mut values = 1;
+    match characteristic.characteristic_type {
+        CharacteristicType::Value => {}
+        CharacteristicType::ValBlk | CharacteristicType::Ascii => {
+            if let Some(matrix_dim) = &characteristic.matrix_dim {
+                for dim in &matrix_dim.dim_list {
+                    values *= u64::from(*dim);
+                }
+            } else if let Some(number) = &characteristic.number {
+                values = u64::from(number.number);
+            }
+        }
+        // one value per combination of axis points
+        _ => return record_layout_size(rl, &axes, None),
+    }
+    record_layout_size(rl, &axes, Some(values))
+}
+
+// Lower bound of the memory reserved for an object: axes are (axis point count, is STD_AXIS), values None
+// means one value per axis point. Only values, axis points and NO_AXIS_PTS are counted.
+fn record_layout_size(rl: &RecordLayout, axes: &[(u16, bool)], values: Option<u64>) -> Option<u64> {
+    let axis_layouts = [
+        (&rl.axis_pts_x, &rl.no_axis_pts_x, &rl.fix_no_axis_pts_x),
+        (&rl.axis_pts_y, &rl.no_axis_pts_y, &rl.fix_no_axis_pts_y),
+        (&rl.axis_pts_z, &rl.no_axis_pts_z, &rl.fix_no_axis_pts_z),
+        (&rl.axis_pts_4, &rl.no_axis_pts_4, &rl.fix_no_axis_pts_4),
+        (&rl.axis_pts_5, &rl.no_axis_pts_5, &rl.fix_no_axis_pts_5),
+    ];
+    let mut size = 0;
+    let mut axis_points_product = 1;
+    for ((count, std_axis), (axis_pts, no_axis_pts, fix_no_axis_pts)) in
+        axes.iter().zip(axis_layouts)
+    {
+        let mut points = u64::from(*count);
+        if let Some(fix_no_axis_pts) = fix_no_axis_pts {
+            points = u64::from(fix_no_axis_pts.number_of_axis_points);
+        }
+        axis_points_product *= points;
+        if let Some(no_axis_pts) = no_axis_pts {
+            size += datatype_size(no_axis_pts.datatype);
+        }
+        // only a STD_AXIS stores its points inside the object
+        if *std_axis && let Some(axis_pts) = axis_pts {
+            if axis_pts.addressing != AddrType::Direct {
+                return None;
+            }
+            size += datatype_size(axis_pts.datatype) * points;
+        }
+    }
+    let values = values.unwrap_or(axis_points_product);
+    if values > 0
+        && let Some(fnc_values) = &rl.fnc_values
+    {
+        if fnc_values.address_type != AddrType::Direct {
+            return None;
+        }
+        size += datatype_size(fnc_values.datatype) * values;
+    }
+    Some(size)
+}
+
+fn datatype_size(datatype: DataType) -> u64 {
+    match datatype {
+        DataType::Ubyte | DataType::Sbyte => 1,
+        DataType::Uword | DataType::Sword | DataType::Float16Ieee => 2,
+        DataType::Ulong | DataType::Slong | DataType::Float32Ieee => 4,
+        DataType::AUint64 | DataType::AInt64 | DataType::Float64Ieee => 8,
+    }
+}
+
 fn get_datatype_limits(a2l_datatype: DataType) -> (f64, f64) {
     match a2l_datatype {
         DataType::Ubyte => (0.0, 255.0),
@@ -1534,7 +1687,7 @@ mod test {
                     AXIS_PTS_REF axis_points
                 /end AXIS_DESCR
             /end CHARACTERISTIC
-            /begin AXIS_PTS axis_points "" 0x1234 NO_INPUT_QUANTITY rl 0 NO_COMPU_METHOD 3 0.0 10.0
+            /begin AXIS_PTS axis_points "" 0x2000 NO_INPUT_QUANTITY rl 0 NO_COMPU_METHOD 3 0.0 10.0
             /end AXIS_PTS
             /begin RECORD_LAYOUT rl
                 FNC_VALUES 0 FLOAT32_IEEE ROW_DIR DIRECT
@@ -1695,7 +1848,7 @@ mod test {
                 /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 1 0 100
                 /end AXIS_DESCR
             /end CHARACTERISTIC
-            /begin CHARACTERISTIC c2 "" MAP 0x1234 rl 0 NO_COMPU_METHOD 0.0 1.0
+            /begin CHARACTERISTIC c2 "" MAP 0x2000 rl 0 NO_COMPU_METHOD 0.0 1.0
             /end CHARACTERISTIC
             /begin RECORD_LAYOUT rl
                 FNC_VALUES 0 FLOAT32_IEEE ROW_DIR DIRECT
@@ -2182,7 +2335,7 @@ mod test {
                 /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 1 -1E39 1E39
                 /end AXIS_DESCR
             /end CHARACTERISTIC
-            /begin AXIS_PTS axis_points "" 0x1234 NO_INPUT_QUANTITY rl2 0 cm2 3 -100000.0 100000.0
+            /begin AXIS_PTS axis_points "" 0x2000 NO_INPUT_QUANTITY rl2 0 cm2 3 -100000.0 100000.0
             /end AXIS_PTS
             /begin MEASUREMENT m "" ULONG cm3 1 1.0 -1000000 1000000
             /end MEASUREMENT
@@ -2294,5 +2447,53 @@ mod test {
         let (a2lfile, _) = load_from_string(A2L_TEXT2, None, true).unwrap();
         let log_msgs = super::check(&a2lfile);
         assert_eq!(log_msgs.len(), 0);
+    }
+
+    #[test]
+    fn check_address_overlaps() {
+        static A2L_TEXT: &str = r#"ASAP2_VERSION 1 71 /begin PROJECT p "" /begin MODULE m ""
+            /begin RECORD_LAYOUT rl_word FNC_VALUES 1 UWORD ROW_DIR DIRECT /end RECORD_LAYOUT
+            /begin RECORD_LAYOUT rl_axis
+                NO_AXIS_PTS_X 1 UWORD
+                AXIS_PTS_X 2 FLOAT32_IEEE INDEX_INCR DIRECT
+            /end RECORD_LAYOUT
+            /begin RECORD_LAYOUT rl_curve
+                NO_AXIS_PTS_X 1 UBYTE
+                AXIS_PTS_X 2 UWORD INDEX_INCR DIRECT
+                FNC_VALUES 3 UWORD COLUMN_DIR DIRECT
+            /end RECORD_LAYOUT
+            /begin CHARACTERISTIC block "" VAL_BLK 0x1000 rl_word 0 NO_COMPU_METHOD 0 100 NUMBER 4 /end CHARACTERISTIC
+            /begin CHARACTERISTIC in_block "" VALUE 0x1004 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+            /begin CHARACTERISTIC after_block "" VALUE 0x1008 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+            /begin CHARACTERISTIC bit "" VALUE 0x1004 rl_word 0 NO_COMPU_METHOD 0 1 BIT_MASK 0x1 /end CHARACTERISTIC
+            /begin CHARACTERISTIC ext "" VALUE 0x1004 rl_word 0 NO_COMPU_METHOD 0 100 ECU_ADDRESS_EXTENSION 1 /end CHARACTERISTIC
+            /begin CHARACTERISTIC no_addr "" VALUE 0 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+            /begin AXIS_PTS axis "" 0x2000 NO_INPUT_QUANTITY rl_axis 0 NO_COMPU_METHOD 4 0 100 /end AXIS_PTS
+            /begin CHARACTERISTIC in_axis "" VALUE 0x2010 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+            /begin CHARACTERISTIC curve "" CURVE 0x3000 rl_curve 0 NO_COMPU_METHOD 0 100
+                /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 3 0 100 /end AXIS_DESCR
+            /end CHARACTERISTIC
+            /begin CHARACTERISTIC in_curve "" VALUE 0x300C rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+            /begin CHARACTERISTIC after_curve "" VALUE 0x300E rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+            /begin CHARACTERISTIC fix_curve "" CURVE 0x4000 rl_word 0 NO_COMPU_METHOD 0 100
+                /begin AXIS_DESCR FIX_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 8 0 10 FIX_AXIS_PAR_DIST 0 1 3 /end AXIS_DESCR
+            /end CHARACTERISTIC
+            /begin CHARACTERISTIC after_fix_curve "" VALUE 0x4006 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+        /end MODULE /end PROJECT"#;
+        let (a2lfile, _) = load_from_string(A2L_TEXT, None, true).unwrap();
+        let mut overlapping = Vec::new();
+        for msg in super::check(&a2lfile) {
+            if let A2lError::ContentError {
+                item_name,
+                description,
+                ..
+            } = msg
+                && description.contains("overlaps")
+            {
+                overlapping.push(item_name);
+            }
+        }
+        // sizes: block 4 * 2, axis 2 + 4 * 4, curve 1 + 3 * 2 + 3 * 2, fix_curve 3 * 2
+        assert_eq!(overlapping, ["in_block", "in_axis", "in_curve"]);
     }
 }
