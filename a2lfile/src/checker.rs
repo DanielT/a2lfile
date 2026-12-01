@@ -96,8 +96,19 @@ pub fn check(a2l_file: &A2lFile) -> Vec<A2lError> {
         for typedef_structure in &module.typedef_structure {
             check_typedef_structure(typedef_structure, &typedefs, &mut results);
         }
+    }
 
-        check_address_overlaps(module, &mut results);
+    results
+}
+
+#[must_use]
+// check that no two CHARACTERISTICs or AXIS_PTS use the same memory
+// with allow_aliases, objects that use exactly the same memory are not reported
+pub fn check_overlapping_addresses(a2l_file: &A2lFile, allow_aliases: bool) -> Vec<A2lError> {
+    let mut results = Vec::new();
+
+    for module in &a2l_file.project.module {
+        check_module_overlapping_addresses(module, allow_aliases, &mut results);
     }
 
     results
@@ -1404,8 +1415,11 @@ fn check_limits_valid(existing: (f64, f64), calculated: (f64, f64)) -> bool {
     (calculated.0 - existing.0) <= epsilon_lower && (existing.1 - calculated.1) <= epsilon_upper
 }
 
-// check that no two CHARACTERISTICs or AXIS_PTS use the same memory
-fn check_address_overlaps(module: &Module, log_msgs: &mut Vec<A2lError>) {
+fn check_module_overlapping_addresses(
+    module: &Module,
+    allow_aliases: bool,
+    log_msgs: &mut Vec<A2lError>,
+) {
     let mut ranges = Vec::new();
     for characteristic in &module.characteristic {
         // a BIT_MASK shares memory on purpose, a VIRTUAL_CHARACTERISTIC has none
@@ -1435,15 +1449,22 @@ fn check_address_overlaps(module: &Module, log_msgs: &mut Vec<A2lError>) {
     ranges.retain(|((_, start, end), _)| *start != 0 && end > start);
     ranges.sort_by_key(|(range, _)| *range);
 
-    // compare each object with the preceding object that reaches furthest
+    // the objects of a group are aliases: they use exactly the same memory
+    // compare each group with the preceding object that reaches furthest
     let mut furthest: Option<&((i16, u64, u64), _)> = None;
-    for current in &ranges {
-        let ((extension, start, end), (blockname, name, line)) = current;
-        if let Some(((other_extension, other_start, other_end), other_item)) = furthest
-            && other_extension == extension
-        {
-            if start < other_end {
-                let (other_blockname, other_name, other_line) = other_item;
+    for group in ranges.chunk_by(|(range, _), (next_range, _)| range == next_range) {
+        let first = &group[0];
+        let ((extension, start, end), _) = first;
+        let overlapped = furthest.filter(|((other_extension, _, other_end), _)| {
+            other_extension == extension && start < other_end
+        });
+        for (index, (_, (blockname, name, line))) in group.iter().enumerate() {
+            let other = if index > 0 && !allow_aliases {
+                Some(first)
+            } else {
+                overlapped
+            };
+            if let Some(((_, other_start, _), (other_blockname, other_name, other_line))) = other {
                 log_msgs.push(A2lError::ContentError {
                     item_name: name.to_string(),
                     blockname: blockname.to_string(),
@@ -1453,11 +1474,10 @@ fn check_address_overlaps(module: &Module, log_msgs: &mut Vec<A2lError>) {
                     ),
                 });
             }
-            if end <= other_end {
-                continue;
-            }
         }
-        furthest = Some(current);
+        if overlapped.is_none_or(|((_, _, other_end), _)| end > other_end) {
+            furthest = Some(first);
+        }
     }
 }
 
@@ -2450,7 +2470,7 @@ mod test {
     }
 
     #[test]
-    fn check_address_overlaps() {
+    fn check_overlapping_addresses() {
         static A2L_TEXT: &str = r#"ASAP2_VERSION 1 71 /begin PROJECT p "" /begin MODULE m ""
             /begin RECORD_LAYOUT rl_word FNC_VALUES 1 UWORD ROW_DIR DIRECT /end RECORD_LAYOUT
             /begin RECORD_LAYOUT rl_axis
@@ -2463,7 +2483,9 @@ mod test {
                 FNC_VALUES 3 UWORD COLUMN_DIR DIRECT
             /end RECORD_LAYOUT
             /begin CHARACTERISTIC block "" VAL_BLK 0x1000 rl_word 0 NO_COMPU_METHOD 0 100 NUMBER 4 /end CHARACTERISTIC
+            /begin CHARACTERISTIC block_alias "" VAL_BLK 0x1000 rl_word 0 NO_COMPU_METHOD 0 100 NUMBER 4 /end CHARACTERISTIC
             /begin CHARACTERISTIC in_block "" VALUE 0x1004 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+            /begin CHARACTERISTIC in_block_alias "" VALUE 0x1004 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
             /begin CHARACTERISTIC after_block "" VALUE 0x1008 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
             /begin CHARACTERISTIC bit "" VALUE 0x1004 rl_word 0 NO_COMPU_METHOD 0 1 BIT_MASK 0x1 /end CHARACTERISTIC
             /begin CHARACTERISTIC ext "" VALUE 0x1004 rl_word 0 NO_COMPU_METHOD 0 100 ECU_ADDRESS_EXTENSION 1 /end CHARACTERISTIC
@@ -2481,19 +2503,30 @@ mod test {
             /begin CHARACTERISTIC after_fix_curve "" VALUE 0x4006 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
         /end MODULE /end PROJECT"#;
         let (a2lfile, _) = load_from_string(A2L_TEXT, None, true).unwrap();
-        let mut overlapping = Vec::new();
-        for msg in super::check(&a2lfile) {
-            if let A2lError::ContentError {
-                item_name,
-                description,
-                ..
-            } = msg
-                && description.contains("overlaps")
-            {
-                overlapping.push(item_name);
+        let overlapping = |allow_aliases| {
+            let mut names = Vec::new();
+            for msg in super::check_overlapping_addresses(&a2lfile, allow_aliases) {
+                if let A2lError::ContentError { item_name, .. } = msg {
+                    names.push(item_name);
+                }
             }
-        }
+            names
+        };
         // sizes: block 4 * 2, axis 2 + 4 * 4, curve 1 + 3 * 2 + 3 * 2, fix_curve 3 * 2
-        assert_eq!(overlapping, ["in_block", "in_axis", "in_curve"]);
+        assert_eq!(
+            overlapping(false),
+            [
+                "block_alias",
+                "in_block",
+                "in_block_alias",
+                "in_axis",
+                "in_curve"
+            ]
+        );
+        // in_block_alias is still reported: it also overlaps block, which is not an alias
+        assert_eq!(
+            overlapping(true),
+            ["in_block", "in_block_alias", "in_axis", "in_curve"]
+        );
     }
 }
