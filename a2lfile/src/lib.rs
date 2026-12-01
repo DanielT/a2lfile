@@ -427,6 +427,15 @@ impl A2lFile {
         checker::check(self)
     }
 
+    #[cfg(feature = "check")]
+    /// check that no two CHARACTERISTICs or AXIS_PTS overlap in memory. This is not part of `check()`.
+    ///
+    /// If `allow_aliases` is set, objects that use exactly the same memory are not reported.
+    #[must_use]
+    pub fn check_overlapping_addresses(&self, allow_aliases: bool) -> Vec<A2lError> {
+        checker::check_overlapping_addresses(self, allow_aliases)
+    }
+
     #[cfg(feature = "sort")]
     /// sort the data in the a2l file.
     /// This changes the order in which the blocks will be written to an output file
