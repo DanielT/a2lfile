@@ -1426,23 +1426,25 @@ fn check_module_overlapping_addresses(
         if characteristic.bit_mask.is_none()
             && characteristic.virtual_characteristic.is_none()
             && let Some(size) = characteristic_size(characteristic, module)
+            && let start = u64::from(characteristic.address)
+            && let Some(end) = start.checked_add(size)
         {
             let extension = extension_value(&characteristic.ecu_address_extension);
-            let start = u64::from(characteristic.address);
             let line = characteristic.get_line();
             let item = ("CHARACTERISTIC", &characteristic.name, line);
-            ranges.push(((extension, start, start + size), item));
+            ranges.push(((extension, start, end), item));
         }
     }
     for axis_pts in &module.axis_pts {
         let axes = [(axis_pts.max_axis_points, true)];
         if let Some(rl) = module.record_layout.get(&axis_pts.deposit_record)
             && let Some(size) = record_layout_size(rl, &axes, Some(0))
+            && let start = u64::from(axis_pts.address)
+            && let Some(end) = start.checked_add(size)
         {
             let extension = extension_value(&axis_pts.ecu_address_extension);
-            let start = u64::from(axis_pts.address);
             let item = ("AXIS_PTS", &axis_pts.name, axis_pts.get_line());
-            ranges.push(((extension, start, start + size), item));
+            ranges.push(((extension, start, end), item));
         }
     }
     // address 0 is a placeholder for objects without a known address
@@ -1505,13 +1507,14 @@ fn characteristic_size(characteristic: &Characteristic, module: &Module) -> Opti
         }
         axes.push((points, std_axis));
     }
-    let mut values = 1;
+    let mut values: u64 = 1;
     match characteristic.characteristic_type {
         CharacteristicType::Value => {}
         CharacteristicType::ValBlk | CharacteristicType::Ascii => {
             if let Some(matrix_dim) = &characteristic.matrix_dim {
+                // unused dimensions are often given as 0 instead of 1 (e.g. MATRIX_DIM 4 0 0)
                 for dim in &matrix_dim.dim_list {
-                    values *= u64::from(*dim);
+                    values = values.checked_mul(u64::from(*dim).max(1))?;
                 }
             } else if let Some(number) = &characteristic.number {
                 values = u64::from(number.number);
@@ -1525,6 +1528,7 @@ fn characteristic_size(characteristic: &Characteristic, module: &Module) -> Opti
 
 // Lower bound of the memory reserved for an object: axes are (axis point count, is STD_AXIS), values None
 // means one value per axis point. Only values, axis points and NO_AXIS_PTS are counted.
+// Returns None if the size is unknown or does not fit in a u64.
 fn record_layout_size(rl: &RecordLayout, axes: &[(u16, bool)], values: Option<u64>) -> Option<u64> {
     let axis_layouts = [
         (&rl.axis_pts_x, &rl.no_axis_pts_x, &rl.fix_no_axis_pts_x),
@@ -1533,8 +1537,8 @@ fn record_layout_size(rl: &RecordLayout, axes: &[(u16, bool)], values: Option<u6
         (&rl.axis_pts_4, &rl.no_axis_pts_4, &rl.fix_no_axis_pts_4),
         (&rl.axis_pts_5, &rl.no_axis_pts_5, &rl.fix_no_axis_pts_5),
     ];
-    let mut size = 0;
-    let mut axis_points_product = 1;
+    let mut size: u64 = 0;
+    let mut axis_points_product: u64 = 1;
     for ((count, std_axis), (axis_pts, no_axis_pts, fix_no_axis_pts)) in
         axes.iter().zip(axis_layouts)
     {
@@ -1542,16 +1546,17 @@ fn record_layout_size(rl: &RecordLayout, axes: &[(u16, bool)], values: Option<u6
         if let Some(fix_no_axis_pts) = fix_no_axis_pts {
             points = u64::from(fix_no_axis_pts.number_of_axis_points);
         }
-        axis_points_product *= points;
+        axis_points_product = axis_points_product.checked_mul(points)?;
         if let Some(no_axis_pts) = no_axis_pts {
-            size += datatype_size(no_axis_pts.datatype);
+            size = size.checked_add(datatype_size(no_axis_pts.datatype))?;
         }
         // only a STD_AXIS stores its points inside the object
         if *std_axis && let Some(axis_pts) = axis_pts {
             if axis_pts.addressing != AddrType::Direct {
                 return None;
             }
-            size += datatype_size(axis_pts.datatype) * points;
+            let axis_size = datatype_size(axis_pts.datatype).checked_mul(points)?;
+            size = size.checked_add(axis_size)?;
         }
     }
     let values = values.unwrap_or(axis_points_product);
@@ -1561,7 +1566,8 @@ fn record_layout_size(rl: &RecordLayout, axes: &[(u16, bool)], values: Option<u6
         if fnc_values.address_type != AddrType::Direct {
             return None;
         }
-        size += datatype_size(fnc_values.datatype) * values;
+        let values_size = datatype_size(fnc_values.datatype).checked_mul(values)?;
+        size = size.checked_add(values_size)?;
     }
     Some(size)
 }
@@ -2528,5 +2534,43 @@ mod test {
             overlapping(true),
             ["in_block", "in_block_alias", "in_axis", "in_curve"]
         );
+    }
+
+    #[test]
+    fn check_overlapping_addresses_2() {
+        static A2L_TEXT: &str = r#"ASAP2_VERSION 1 71 /begin PROJECT p "" /begin MODULE m ""
+            /begin RECORD_LAYOUT rl_word FNC_VALUES 1 UWORD ROW_DIR DIRECT /end RECORD_LAYOUT
+            /begin RECORD_LAYOUT rl_f64 FNC_VALUES 1 FLOAT64_IEEE ROW_DIR DIRECT /end RECORD_LAYOUT
+            /begin RECORD_LAYOUT rl_axis
+                NO_AXIS_PTS_X 1 UWORD
+                AXIS_PTS_X 2 FLOAT64_IEEE INDEX_INCR DIRECT
+                FNC_VALUES 3 FLOAT64_IEEE COLUMN_DIR DIRECT
+            /end RECORD_LAYOUT
+            /begin CHARACTERISTIC huge_blk "" VAL_BLK 0x1000 rl_f64 0 NO_COMPU_METHOD 0 100
+                MATRIX_DIM 65535 65535 65535 65535 65535
+            /end CHARACTERISTIC
+            /begin CHARACTERISTIC huge_cube "" CUBE_5 0x2000 rl_axis 0 NO_COMPU_METHOD 0 100
+                /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 65535 0 100 /end AXIS_DESCR
+                /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 65535 0 100 /end AXIS_DESCR
+                /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 65535 0 100 /end AXIS_DESCR
+                /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 65535 0 100 /end AXIS_DESCR
+                /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 65535 0 100 /end AXIS_DESCR
+            /end CHARACTERISTIC
+            /begin CHARACTERISTIC zero_dim_blk "" VAL_BLK 0x3000 rl_word 0 NO_COMPU_METHOD 0 100
+                MATRIX_DIM 4 0 0
+            /end CHARACTERISTIC
+            /begin CHARACTERISTIC in_zero_dim_blk "" VALUE 0x3006 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+            /begin CHARACTERISTIC after_zero_dim_blk "" VALUE 0x3008 rl_word 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+        /end MODULE /end PROJECT"#;
+        let (a2lfile, _) = load_from_string(A2L_TEXT, None, false).unwrap();
+        let mut names = Vec::new();
+        // objects whose size overflows u64 must be skipped instead of causing a panic
+        for msg in super::check_overlapping_addresses(&a2lfile, false) {
+            if let A2lError::ContentError { item_name, .. } = msg {
+                names.push(item_name);
+            }
+        }
+        // a dimension of 0 in MATRIX_DIM counts as 1, so zero_dim_blk has 4 * 2 bytes
+        assert_eq!(names, ["in_zero_dim_blk"]);
     }
 }
