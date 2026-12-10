@@ -1,5 +1,11 @@
 # Changelog
 
+## Version 3.6.0
+
+### Features
+
+- `check_overlapping_addresses()` reports objects whose memory overlaps (Benedikt Woermann)
+
 ## Version 3.5.1
 
 ### Fixes
