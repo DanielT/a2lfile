@@ -2515,6 +2515,85 @@ mod test {
     }
 
     #[test]
+    fn check_shared_namespaces() {
+        static A2L_TEXT: &str = r#"ASAP2_VERSION 1 71 /begin PROJECT p "" /begin MODULE m ""
+            /begin RECORD_LAYOUT rl
+                AXIS_PTS_X 1 UBYTE INDEX_INCR DIRECT
+                FNC_VALUES 2 UBYTE ROW_DIR DIRECT
+            /end RECORD_LAYOUT
+            /begin AXIS_PTS x "" 0x1000 NO_INPUT_QUANTITY rl 0 NO_COMPU_METHOD 5 0 100 /end AXIS_PTS
+            /begin CHARACTERISTIC x "" VALUE 0x2000 rl 0 NO_COMPU_METHOD 0 100 /end CHARACTERISTIC
+            /begin INSTANCE x "" tm 0x3000 /end INSTANCE
+            /begin TYPEDEF_MEASUREMENT tm "" UBYTE NO_COMPU_METHOD 0 0 0 100 /end TYPEDEF_MEASUREMENT
+            /begin TYPEDEF_AXIS x "" NO_INPUT_QUANTITY rl 0 NO_COMPU_METHOD 5 0 100 /end TYPEDEF_AXIS
+            /begin TYPEDEF_BLOB x "" 1 /end TYPEDEF_BLOB
+            /begin TYPEDEF_CHARACTERISTIC x "" VALUE rl 0 NO_COMPU_METHOD 0 100 /end TYPEDEF_CHARACTERISTIC
+            /begin TYPEDEF_MEASUREMENT x "" UBYTE NO_COMPU_METHOD 0 0 0 100 /end TYPEDEF_MEASUREMENT
+            /begin TYPEDEF_STRUCTURE x "" 1 /end TYPEDEF_STRUCTURE
+            /begin COMPU_TAB x "" TAB_NOINTP 1 0 0 /end COMPU_TAB
+            /begin COMPU_VTAB x "" TAB_VERB 1 0 "off" /end COMPU_VTAB
+            /begin COMPU_VTAB_RANGE x "" 1 0 1 "off" /end COMPU_VTAB_RANGE
+        /end MODULE /end PROJECT"#;
+        let (file, _) = load_from_string(A2L_TEXT, None, true).unwrap();
+        let errors = file.check();
+        let expected = [
+            ("AXIS_PTS", "CHARACTERISTIC"),
+            ("AXIS_PTS", "INSTANCE"),
+            ("TYPEDEF_AXIS", "TYPEDEF_BLOB"),
+            ("TYPEDEF_AXIS", "TYPEDEF_CHARACTERISTIC"),
+            ("TYPEDEF_AXIS", "TYPEDEF_MEASUREMENT"),
+            ("TYPEDEF_AXIS", "TYPEDEF_STRUCTURE"),
+            ("COMPU_TAB", "COMPU_VTAB"),
+            ("COMPU_TAB", "COMPU_VTAB_RANGE"),
+        ];
+        assert_eq!(errors.len(), expected.len());
+        for (first, other) in expected {
+            assert!(
+                errors.iter().any(|error| matches!(
+                    error,
+                    A2lError::NameCollisionError2 { blockname_1, blockname_2, .. }
+                        if blockname_1 == first && blockname_2 == other
+                )),
+                "Missing collision: {first} and {other}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_separate_namespaces() {
+        for (kind, fields) in [
+            ("FRAME", "\"\" 1 2"),
+            ("FUNCTION", "\"\""),
+            ("GROUP", "\"\" ROOT"),
+            ("RECORD_LAYOUT", "FNC_VALUES 1 UBYTE ROW_DIR DIRECT"),
+            (
+                "TRANSFORMER",
+                r#""v" "dll32" "dll64" 1 ON_CHANGE NO_INVERSE_TRANSFORMER"#,
+            ),
+            ("UNIT", r#""" "V" DERIVED"#),
+        ] {
+            let block = format!("/begin {kind} x {fields} /end {kind}");
+            let text = format!(
+                r#"ASAP2_VERSION 1 71 /begin PROJECT p "" /begin MODULE m ""
+                    /begin MEASUREMENT x "" UBYTE NO_COMPU_METHOD 0 0 0 100 /end MEASUREMENT
+                    {block}
+                    {block}
+                /end MODULE /end PROJECT"#
+            );
+            let (file, _) = load_from_string(&text, None, true).unwrap();
+            let errors = file.check();
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [A2lError::NameCollisionError { blockname, item_name, .. }]
+                        if blockname == kind && item_name == "x"
+                ),
+                "{kind}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn check_limit_order() {
         static A2L_TEXT: &str = r#"ASAP2_VERSION 1 71 /begin PROJECT p "" /begin MODULE m ""
             /begin RECORD_LAYOUT rl FNC_VALUES 1 UBYTE ROW_DIR DIRECT /end RECORD_LAYOUT
