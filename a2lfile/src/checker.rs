@@ -3,7 +3,7 @@ use crate::{
     module::{AnyCompuTab, AnyObject, AnyTypedef},
     specification::*,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CharacteristicWrapper<'a> {
@@ -20,6 +20,8 @@ pub fn check(a2l_file: &A2lFile) -> Vec<A2lError> {
         let compu_tabs = module.compu_tabs();
         let objects = module.objects();
         let typedefs = module.typedefs();
+
+        check_duplicate_names(module, &objects, &typedefs, &compu_tabs, &mut results);
 
         for axis_pts in &module.axis_pts {
             check_axis_pts(axis_pts, module, &objects, &typedefs, &mut results);
@@ -124,6 +126,15 @@ fn check_axis_descr(
     log_msgs: &mut Vec<A2lError>,
 ) {
     let line = axis_descr.get_line();
+    check_limit_order(
+        parent_name,
+        format_args!("AXIS_DESCR[{idx}] of CHARACTERISTIC"),
+        line,
+        axis_descr.lower_limit,
+        axis_descr.upper_limit,
+        log_msgs,
+    );
+
     if axis_descr.input_quantity != "NO_INPUT_QUANTITY"
         && !objects.contains_key(&axis_descr.input_quantity)
         && module
@@ -300,6 +311,14 @@ fn check_typedef_axis(
 ) {
     let name = t_axis.get_name();
     let line = t_axis.get_line();
+    check_limit_order(
+        name,
+        "TYPEDEF_AXIS",
+        line,
+        t_axis.lower_limit,
+        t_axis.upper_limit,
+        log_msgs,
+    );
 
     if t_axis.input_quantity != "NO_INPUT_QUANTITY"
         && !objects.contains_key(&t_axis.input_quantity)
@@ -348,6 +367,14 @@ fn check_axis_pts(
 ) {
     let name = &axis_pts.name;
     let line = axis_pts.get_line();
+    check_limit_order(
+        name,
+        "AXIS_PTS",
+        line,
+        axis_pts.lower_limit,
+        axis_pts.upper_limit,
+        log_msgs,
+    );
 
     if axis_pts.conversion != "NO_COMPU_METHOD"
         && !module.compu_method.contains_key(&axis_pts.conversion)
@@ -545,6 +572,16 @@ fn check_characteristic_common(
     let kind = characteristic.kind();
     let name = characteristic.name();
     let line = characteristic.line();
+    check_limit_order(
+        name,
+        kind,
+        line,
+        characteristic.lower_limit(),
+        characteristic.upper_limit(),
+        log_msgs,
+    );
+    let (matrix_dim, number) = characteristic.dimensions();
+    check_dimensions(name, kind, matrix_dim, number, log_msgs);
 
     if characteristic.conversion() != "NO_COMPU_METHOD"
         && !module
@@ -1027,6 +1064,21 @@ fn check_measurement(
 ) {
     let name = &measurement.name;
     let line = measurement.get_line();
+    check_limit_order(
+        name,
+        "MEASUREMENT",
+        line,
+        measurement.lower_limit,
+        measurement.upper_limit,
+        log_msgs,
+    );
+    check_dimensions(
+        name,
+        "MEASUREMENT",
+        measurement.matrix_dim.as_ref(),
+        None,
+        log_msgs,
+    );
 
     if measurement.conversion != "NO_COMPU_METHOD"
         && !module.compu_method.contains_key(&measurement.conversion)
@@ -1072,6 +1124,21 @@ fn check_typedef_measurement(
 ) {
     let name = &t_measurement.name;
     let line = t_measurement.get_line();
+    check_limit_order(
+        name,
+        "TYPEDEF_MEASUREMENT",
+        line,
+        t_measurement.lower_limit,
+        t_measurement.upper_limit,
+        log_msgs,
+    );
+    check_dimensions(
+        name,
+        "TYPEDEF_MEASUREMENT",
+        t_measurement.matrix_dim.as_ref(),
+        None,
+        log_msgs,
+    );
 
     if t_measurement.conversion != "NO_COMPU_METHOD"
         && !module.compu_method.contains_key(&t_measurement.conversion)
@@ -1300,6 +1367,13 @@ fn check_instance(
 ) {
     let name = &instance.name;
     let line = instance.get_line();
+    check_dimensions(
+        name,
+        "INSTANCE",
+        instance.matrix_dim.as_ref(),
+        None,
+        log_msgs,
+    );
 
     if !typedefs.contains_key(&instance.type_ref) {
         log_msgs.push(A2lError::CrossReferenceError {
@@ -1330,6 +1404,152 @@ fn check_typedef_structure(
                 target_name: sc.component_type.clone(),
             });
         }
+    }
+}
+
+// names must be unique within each namespace of a module
+fn check_duplicate_names(
+    module: &Module,
+    objects: &ItemList<AnyObject>,
+    typedefs: &ItemList<AnyTypedef>,
+    compu_tabs: &ItemList<AnyCompuTab>,
+    log_msgs: &mut Vec<A2lError>,
+) {
+    let object_kind = |object: &AnyObject| match object {
+        AnyObject::AxisPts(_) => "AXIS_PTS",
+        AnyObject::Blob(_) => "BLOB",
+        AnyObject::Characteristic(_) => "CHARACTERISTIC",
+        AnyObject::Instance(_) => "INSTANCE",
+        AnyObject::Measurement(_) => "MEASUREMENT",
+    };
+    let typedef_kind = |typedef: &AnyTypedef| match typedef {
+        AnyTypedef::TypedefAxis(_) => "TYPEDEF_AXIS",
+        AnyTypedef::TypedefBlob(_) => "TYPEDEF_BLOB",
+        AnyTypedef::TypedefCharacteristic(_) => "TYPEDEF_CHARACTERISTIC",
+        AnyTypedef::TypedefMeasurement(_) => "TYPEDEF_MEASUREMENT",
+        AnyTypedef::TypedefStructure(_) => "TYPEDEF_STRUCTURE",
+    };
+    let compu_tab_kind = |compu_tab: &AnyCompuTab| match compu_tab {
+        AnyCompuTab::CompuTab(_) => "COMPU_TAB",
+        AnyCompuTab::CompuVtab(_) => "COMPU_VTAB",
+        AnyCompuTab::CompuVtabRange(_) => "COMPU_VTAB_RANGE",
+    };
+
+    check_namespace(objects, object_kind, AnyObject::get_line, log_msgs);
+    check_namespace(typedefs, typedef_kind, AnyTypedef::get_line, log_msgs);
+    check_namespace(compu_tabs, compu_tab_kind, AnyCompuTab::get_line, log_msgs);
+    check_namespace(
+        &module.compu_method,
+        |_| "COMPU_METHOD",
+        CompuMethod::get_line,
+        log_msgs,
+    );
+    check_namespace(&module.frame, |_| "FRAME", Frame::get_line, log_msgs);
+    check_namespace(
+        &module.function,
+        |_| "FUNCTION",
+        Function::get_line,
+        log_msgs,
+    );
+    check_namespace(&module.group, |_| "GROUP", Group::get_line, log_msgs);
+    check_namespace(
+        &module.record_layout,
+        |_| "RECORD_LAYOUT",
+        RecordLayout::get_line,
+        log_msgs,
+    );
+    check_namespace(
+        &module.transformer,
+        |_| "TRANSFORMER",
+        Transformer::get_line,
+        log_msgs,
+    );
+    check_namespace(&module.unit, |_| "UNIT", Unit::get_line, log_msgs);
+}
+
+// report each item whose name is already used by an earlier item in the namespace
+fn check_namespace<T: A2lObjectName>(
+    namespace: &ItemList<T>,
+    kind: impl Fn(&T) -> &'static str,
+    line: impl Fn(&T) -> u32,
+    log_msgs: &mut Vec<A2lError>,
+) {
+    let mut seen = HashMap::with_capacity(namespace.len());
+    for item in namespace {
+        let name = item.get_name();
+        let first = match seen.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(item);
+                continue;
+            }
+            Entry::Occupied(entry) => *entry.get(),
+        };
+        if kind(first) == kind(item) {
+            log_msgs.push(A2lError::NameCollisionError {
+                item_name: name.to_string(),
+                blockname: kind(item).to_string(),
+                line_1: line(first),
+                line_2: line(item),
+            });
+        } else {
+            log_msgs.push(A2lError::NameCollisionError2 {
+                item_name: name.to_string(),
+                blockname_1: kind(first).to_string(),
+                line_1: line(first),
+                blockname_2: kind(item).to_string(),
+                line_2: line(item),
+            });
+        }
+    }
+}
+
+fn check_limit_order(
+    item_name: &str,
+    blockname: impl std::fmt::Display,
+    line: u32,
+    lower_limit: f64,
+    upper_limit: f64,
+    log_msgs: &mut Vec<A2lError>,
+) {
+    if lower_limit > upper_limit {
+        log_msgs.push(A2lError::ContentError {
+            item_name: item_name.to_string(),
+            blockname: blockname.to_string(),
+            line,
+            description: format!(
+                "Lower limit {lower_limit} is greater than upper limit {upper_limit}."
+            ),
+        });
+    }
+}
+
+// a dimension of 0 means that the object has no memory at all
+fn check_dimensions(
+    item_name: &str,
+    blockname: &str,
+    matrix_dim: Option<&MatrixDim>,
+    number: Option<&Number>,
+    log_msgs: &mut Vec<A2lError>,
+) {
+    if let Some(matrix_dim) = matrix_dim
+        && matrix_dim.dim_list.contains(&0)
+    {
+        log_msgs.push(A2lError::ContentError {
+            item_name: item_name.to_string(),
+            blockname: blockname.to_string(),
+            line: matrix_dim.get_line(),
+            description: "MATRIX_DIM contains a dimension of 0.".to_string(),
+        });
+    }
+    if let Some(number) = number
+        && number.number == 0
+    {
+        log_msgs.push(A2lError::ContentError {
+            item_name: item_name.to_string(),
+            blockname: blockname.to_string(),
+            line: number.get_line(),
+            description: "NUMBER is 0.".to_string(),
+        });
     }
 }
 
@@ -1652,6 +1872,13 @@ impl CharacteristicWrapper<'_> {
         match self {
             CharacteristicWrapper::Characteristic(c) => c.upper_limit,
             CharacteristicWrapper::TypedefCharacteristic(tc) => tc.upper_limit,
+        }
+    }
+
+    fn dimensions(&self) -> (Option<&MatrixDim>, Option<&Number>) {
+        match self {
+            Self::Characteristic(c) => (c.matrix_dim.as_ref(), c.number.as_ref()),
+            Self::TypedefCharacteristic(tc) => (tc.matrix_dim.as_ref(), tc.number.as_ref()),
         }
     }
 
@@ -2252,6 +2479,95 @@ mod test {
 
         // invalid component type
         assert_eq!(log_msgs.len(), 1);
+    }
+
+    #[test]
+    fn check_duplicate_names() {
+        static A2L_TEXT: &str = r#"ASAP2_VERSION 1 71 /begin PROJECT p "" /begin MODULE m ""
+            /begin MEASUREMENT same_kind "" UBYTE NO_COMPU_METHOD 0 0 0 100 /end MEASUREMENT
+            /begin MEASUREMENT same_kind "" UBYTE NO_COMPU_METHOD 0 0 0 100 /end MEASUREMENT
+            /begin MEASUREMENT cross_kind "" UBYTE NO_COMPU_METHOD 0 0 0 100 /end MEASUREMENT
+            /begin BLOB cross_kind "" 0x1000 16 /end BLOB
+            /begin COMPU_METHOD cm "" IDENTICAL "%4.2" "" /end COMPU_METHOD
+            /begin COMPU_METHOD cm "" IDENTICAL "%4.2" "" /end COMPU_METHOD
+            /begin COMPU_METHOD cm "" IDENTICAL "%4.2" "" /end COMPU_METHOD
+        /end MODULE /end PROJECT"#;
+        let (mut a2lfile, _) = load_from_string(A2L_TEXT, None, true).unwrap();
+        // Removing one duplicate can invalidate the ItemList name index.
+        a2lfile.project.module[0].compu_method.pop().unwrap();
+        let log_msgs = super::check(&a2lfile);
+
+        let messages: Vec<String> = log_msgs.iter().map(|msg| msg.to_string()).collect();
+        assert_eq!(
+            messages,
+            [
+                r#"Name collision: MEASUREMENT blocks on line 2 and 3 both use the name "same_kind""#,
+                r#"Name collision: BLOB on line 5 and MEASUREMENT on line 4 both use the name "cross_kind""#,
+                r#"Name collision: COMPU_METHOD blocks on line 6 and 7 both use the name "cm""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn check_limit_order() {
+        static A2L_TEXT: &str = r#"ASAP2_VERSION 1 71 /begin PROJECT p "" /begin MODULE m ""
+            /begin RECORD_LAYOUT rl FNC_VALUES 1 UBYTE ROW_DIR DIRECT /end RECORD_LAYOUT
+            /begin RECORD_LAYOUT rl_axis AXIS_PTS_X 1 UBYTE INDEX_INCR DIRECT /end RECORD_LAYOUT
+            /begin RECORD_LAYOUT rl_curve
+                FNC_VALUES 1 UBYTE ROW_DIR DIRECT
+                AXIS_PTS_X 2 UBYTE INDEX_INCR DIRECT
+            /end RECORD_LAYOUT
+            /begin CHARACTERISTIC c "" VALUE 0x1000 rl 0 NO_COMPU_METHOD 100 10 /end CHARACTERISTIC
+            /begin CHARACTERISTIC curve "" CURVE 0x2000 rl_curve 0 NO_COMPU_METHOD 0 100
+                /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 5 100 10 /end AXIS_DESCR
+            /end CHARACTERISTIC
+            /begin AXIS_PTS ap "" 0x3000 NO_INPUT_QUANTITY rl_axis 0 NO_COMPU_METHOD 5 100 10 /end AXIS_PTS
+            /begin MEASUREMENT meas "" UBYTE NO_COMPU_METHOD 0 0 100 10 /end MEASUREMENT
+            /begin MEASUREMENT equal "" UBYTE NO_COMPU_METHOD 0 0 10 10 /end MEASUREMENT
+        /end MODULE /end PROJECT"#;
+        let (a2lfile, _) = load_from_string(A2L_TEXT, None, true).unwrap();
+        let log_msgs = super::check(&a2lfile);
+
+        // c, the axis of curve, ap and meas; equal limits are valid
+        assert_eq!(log_msgs.len(), 4);
+        for msg in &log_msgs {
+            assert!(
+                msg.to_string()
+                    .contains("Lower limit 100 is greater than upper limit 10.")
+            );
+        }
+    }
+
+    #[test]
+    fn check_dimensions() {
+        static A2L_TEXT: &str = r#"ASAP2_VERSION 1 71 /begin PROJECT p "" /begin MODULE m ""
+            /begin RECORD_LAYOUT rl FNC_VALUES 1 UBYTE ROW_DIR DIRECT /end RECORD_LAYOUT
+            /begin CHARACTERISTIC dim0 "" VAL_BLK 0x1000 rl 0 NO_COMPU_METHOD 0 100
+                MATRIX_DIM 0
+            /end CHARACTERISTIC
+            /begin CHARACTERISTIC number0 "" VAL_BLK 0x2000 rl 0 NO_COMPU_METHOD 0 100
+                NUMBER 0
+            /end CHARACTERISTIC
+            /begin CHARACTERISTIC valid "" VAL_BLK 0x3000 rl 0 NO_COMPU_METHOD 0 100
+                MATRIX_DIM 2 3
+            /end CHARACTERISTIC
+            /begin MEASUREMENT meas "" UBYTE NO_COMPU_METHOD 0 0 0 100
+                MATRIX_DIM 2 0
+            /end MEASUREMENT
+            /begin TYPEDEF_MEASUREMENT tm "" UBYTE NO_COMPU_METHOD 0 0 0 100 /end TYPEDEF_MEASUREMENT
+            /begin INSTANCE inst "" tm 0x4000
+                MATRIX_DIM 0
+            /end INSTANCE
+        /end MODULE /end PROJECT"#;
+        let (a2lfile, _) = load_from_string(A2L_TEXT, None, true).unwrap();
+        let log_msgs = super::check(&a2lfile);
+
+        let messages: Vec<String> = log_msgs.iter().map(|msg| msg.to_string()).collect();
+        assert_eq!(messages.len(), 4);
+        assert!(messages[0].contains("dim0") && messages[0].contains("MATRIX_DIM"));
+        assert!(messages[1].contains("number0") && messages[1].contains("NUMBER is 0"));
+        assert!(messages[2].contains("meas") && messages[2].contains("MATRIX_DIM"));
+        assert!(messages[3].contains("inst") && messages[3].contains("MATRIX_DIM"));
     }
 
     #[test]
